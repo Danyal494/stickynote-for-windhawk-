@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              floating-notepad-widget
 // @name            Sticky Notes Widget
-// @description     Soft sticky notes with smooth edges, index tabs, reminders, checkboxes and a whiteboard
-// @version         1.5
+// @description     Soft sticky notes with smooth edges, index tabs, reminders, checkboxes, a whiteboard and a glass (transparency) effect
+// @version         1.6
 // @author          Danyal Khan
 // @include         explorer.exe
 // @compilerOptions -lgdi32 -lgdiplus -lwinmm
@@ -28,6 +28,9 @@ Sticky notes widget.
   it. Closing it (x) erases everything.
 - Colors popup has three rows: Note color, Text color ("A" = automatic) and
   Tab color ("=" = same as the note). Colors fade smoothly when they change.
+  Under the colors there is one "Glass opacity" slider that controls the note
+  and the tabs together (100% = solid, lower = see-through like glass). The
+  text stays sharp. It applies to all notes and is remembered.
 - Pin = always on top and locked in place. Unpinned = drag by the top bar,
   resize by dragging the right edge, bottom edge or bottom-right corner.
 - Click a checkbox to tick it: the item gets a line through it. Enter on a
@@ -156,6 +159,9 @@ static const int STRIKE_W = 2;     // thickness of the line through ticked items
 static const wchar_t CH_OFF = 0x2610;  // empty box
 static const wchar_t CH_ON = 0x2611;   // ticked box
 
+// glass effect: opacity of the note body and of the tabs, in percent (100 = solid)
+static const int ALPHA_MIN = 10;
+
 enum { B_CHECK = 1, B_BELL, B_BOARD, B_BIN, B_ADD, B_PIN, B_COLOR };
 
 // number of swatches in each row of the color popup (each array below has this many)
@@ -180,11 +186,13 @@ static const COLORREF TAB_COLORS[SW_N] = {
     RGB(120, 196, 140), RGB(100, 165, 225), RGB(165, 135, 222), RGB(90, 200, 190),
     RGB(225, 100, 100), RGB(200, 170, 120), RGB(150, 160, 175), RGB(235, 210, 90)};
 
-// color popup layout (3 sections: Note, Text, Tab)
+// color popup layout (3 color sections: Note, Text, Tab, then 2 glass sliders)
 static const int POP_PAD = 14, POP_SW = 24, POP_GAP = 8, POP_COLS = 7, POP_LABEL_H = 20;
 static const int POP_SEC = POP_LABEL_H + 2 * (POP_SW + POP_GAP) + 4;
 static const int POP_W = POP_PAD * 2 + POP_COLS * POP_SW + (POP_COLS - 1) * POP_GAP;
-static const int POP_H = POP_PAD * 2 + 3 * POP_SEC - 10;
+static const int POP_SL_Y = POP_PAD + 3 * POP_SEC - 4;  // where the slider block starts
+static const int POP_SL_H = 38;                          // height of one slider (label + track)
+static const int POP_H = POP_SL_Y + POP_SL_H + POP_PAD - 4;  // one glass slider
 
 // reminder popup / toast sizes
 static const int REM_W = 300;
@@ -225,6 +233,10 @@ static bool g_pinned = false;
 static bool g_closing = false;
 static int g_lastFirst = -1, g_lastCount = -1;
 
+// glass effect (applies to all notes)
+static int g_bodyAlpha = 100;  // opacity of the note body, 10..100 percent
+static int g_tabAlpha = 100;   // opacity of the tabs, 10..100 percent
+
 // colors as currently shown on screen; they glide toward the real colors of the notes
 static COLORREF g_bodyShown = RGB(255, 233, 168);
 static COLORREF g_textShown = RGB(72, 64, 56);
@@ -238,6 +250,7 @@ static SIZE g_dragSize;
 
 static HWND g_popup = nullptr;       // color popup
 static int g_popHover = -1;
+static int g_popDrag = -1;           // glass slider being dragged (0 = note, 1 = tab), -1 = none
 static bool g_popTracking = false;
 static DWORD g_popClosedAt = 0;
 
@@ -309,6 +322,17 @@ static int TabStride() { return g_tabH + g_tabGap; }
 static int MinH() {
     int need = TAB_TOP + MAX_NOTES * TabStride() + 8;
     return need > MIN_H ? need : MIN_H;
+}
+
+// the area (in note-window coordinates) where the text box sits
+static RECT TextAreaRect() {
+    RECT s = SelfRect();
+    RECT r;
+    r.left = BodyL() + 14;
+    r.top = TOP_H + 10;
+    r.right = r.left + (s.right - g_strip - 14 - 24);
+    r.bottom = r.top + (s.bottom - TOP_H - 10 - 18);
+    return r;
 }
 
 // reads the Tabs, Notepad size and Time format settings
@@ -637,6 +661,8 @@ static void SaveAll() {
     WriteInt(ini, L"s", L"count", (int)g_notes.size());
     WriteInt(ini, L"s", L"active", g_active);
     WriteInt(ini, L"s", L"pinned", g_pinned ? 1 : 0);
+    WriteInt(ini, L"s", L"bodyalpha", g_bodyAlpha);
+    WriteInt(ini, L"s", L"tabalpha", g_tabAlpha);
     RECT r;
     GetWindowRect(g_hwnd, &r);
     WriteInt(ini, L"pos", L"x", r.left);
@@ -692,6 +718,8 @@ static void LoadAll() {
     g_active = GetPrivateProfileIntW(L"s", L"active", 0, ini.c_str());
     if (g_active < 0 || g_active >= (int)g_notes.size()) g_active = 0;
     g_pinned = GetPrivateProfileIntW(L"s", L"pinned", 0, ini.c_str()) != 0;
+    g_bodyAlpha = ClampInt(GetPrivateProfileIntW(L"s", L"bodyalpha", 100, ini.c_str()), ALPHA_MIN, 100);
+    g_tabAlpha = g_bodyAlpha;  // one slider controls both
 }
 
 // ---------- layout ----------
@@ -1047,15 +1075,41 @@ static void PaintMain(G::Graphics& g, int W, int H) {
         }
     }
 
-    // tabs first (the note is drawn over their inner ends); the selected tab is drawn last
-    for (int i = 0; i < n; i++)
-        if (i != g_active) DrawTab(g, i, W);
-    DrawTab(g, g_active, W);
-
-    // body
+    // the note body outline; it is also used to cut the tabs, so that the inner end of a
+    // tab never shows through the (see-through) body
     G::GraphicsPath body;
     RoundRectPath(body, (float)bl, 0.0f, (float)(W - g_strip), (float)H, (float)RADIUS);
-    G::SolidBrush bb(GC(g_bodyShown));
+
+    // tabs (the selected tab is drawn last)
+    g.SetClip(&body, G::CombineModeExclude);
+    if (g_tabAlpha >= 100) {
+        for (int i = 0; i < n; i++)
+            if (i != g_active) DrawTab(g, i, W);
+        DrawTab(g, g_active, W);
+    } else {
+        // glass tabs: draw them solid on a separate layer first, then blend the whole layer
+        // once, so tabs that overlap each other do not get darker where they meet
+        G::Bitmap layer(W, H, PixelFormat32bppARGB);
+        {
+            G::Graphics lg(&layer);
+            lg.SetSmoothingMode(G::SmoothingModeAntiAlias);
+            for (int i = 0; i < n; i++)
+                if (i != g_active) DrawTab(lg, i, W);
+            DrawTab(lg, g_active, W);
+        }
+        G::ColorMatrix cm;
+        memset(&cm, 0, sizeof(cm));
+        cm.m[0][0] = cm.m[1][1] = cm.m[2][2] = cm.m[4][4] = 1.0f;
+        cm.m[3][3] = g_tabAlpha / 100.0f;
+        G::ImageAttributes ia;
+        ia.SetColorMatrix(&cm, G::ColorMatrixFlagsDefault, G::ColorAdjustTypeBitmap);
+        g.SetInterpolationMode(G::InterpolationModeNearestNeighbor);
+        g.DrawImage(&layer, G::Rect(0, 0, W, H), 0, 0, W, H, G::UnitPixel, &ia);
+    }
+    g.ResetClip();
+
+    // body
+    G::SolidBrush bb(GC(g_bodyShown, g_bodyAlpha * 255 / 100));
     g.FillPath(&bb, &body);
 
     // top bar separator
@@ -1170,12 +1224,18 @@ static bool ColorsSettled() {
     return true;
 }
 
-// the text box paints with this brush, so it follows the fading body color
+// the text box paints with this brush, so it follows the fading body color.
+// The text window is color-keyed with the same color: everything painted in the body
+// color is see-through, so the glass body shows through behind the text (the letters stay solid).
 static void UpdateBrush() {
     if (g_bgBrush) DeleteObject(g_bgBrush);
     g_bgBrush = CreateSolidBrush(g_bodyShown);
     if (g_host) InvalidateRect(g_host, nullptr, TRUE);
-    if (g_edit) InvalidateRect(g_edit, nullptr, TRUE);
+    if (EditAlive()) {
+        InvalidateRect(g_edit, nullptr, TRUE);
+        UpdateWindow(g_edit);  // repaint now, so the new key color matches the new paint
+    }
+    if (g_host) SetLayeredWindowAttributes(g_host, g_bodyShown, 0, LWA_COLORKEY);
 }
 
 // call after any color change: fades to the new colors
@@ -2044,7 +2104,62 @@ static void DrawStrikes(HWND h) {
     ReleaseDC(h, dc);
 }
 
+// ---- clicking a checkbox ----
+// pe = a point in the text box (client coordinates). Returns the line number if the point is
+// on the box of a checkbox line, otherwise -1.
+static int CheckboxLineAt(POINT pe) {
+    if (!EditAlive() || pe.x < 0 || pe.x >= 30 || pe.y < 0) return -1;
+    LRESULT r = SendMessageW(g_edit, EM_CHARFROMPOS, 0, MAKELPARAM(pe.x, pe.y));
+    int line = HIWORD(r);
+    wchar_t c = LineFirstChar(line);
+    if (c != CH_OFF && c != CH_ON) return -1;
+    int st = (int)SendMessageW(g_edit, EM_LINEINDEX, line, 0);
+    LRESULT p = SendMessageW(g_edit, EM_POSFROMCHAR, st, 0);
+    int py = (short)HIWORD(p);
+    if (pe.y >= py && pe.y < py + g_lineH) return line;
+    return -1;
+}
+
+// ticks / unticks the checkbox on that line (the selection stays where it was)
+static void ToggleCheckLine(int line) {
+    wchar_t c = LineFirstChar(line);
+    if (c != CH_OFF && c != CH_ON) return;
+    int st = (int)SendMessageW(g_edit, EM_LINEINDEX, line, 0);
+    DWORD s = 0, e = 0;
+    SendMessageW(g_edit, EM_GETSEL, (WPARAM)&s, (LPARAM)&e);
+    SendMessageW(g_edit, EM_SETSEL, st, st + 1);
+    wchar_t n[2] = {c == CH_OFF ? CH_ON : CH_OFF, 0};
+    SendMessageW(g_edit, EM_REPLACESEL, TRUE, (LPARAM)n);
+    SendMessageW(g_edit, EM_SETSEL, s, e);
+    InvalidateRect(g_edit, nullptr, TRUE);  // repaint so the line through the text appears / goes away
+}
+
+// same test for a point in the note window (the see-through text window lets clicks fall through)
+static bool CheckboxAtMain(POINT pt) {
+    RECT ta = TextAreaRect();
+    if (!PtInRect(&ta, pt)) return false;
+    POINT pe = {pt.x - ta.left, pt.y - ta.top};
+    return CheckboxLineAt(pe) >= 0;
+}
+
 static LRESULT CALLBACK EditProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_SETCURSOR && LOWORD(l) == HTCLIENT) {  // hand pointer over a checkbox
+        POINT cp;
+        GetCursorPos(&cp);
+        ScreenToClient(h, &cp);
+        if (CheckboxLineAt(cp) >= 0) {
+            SetCursor(LoadCursor(nullptr, IDC_HAND));
+            return TRUE;
+        }
+    }
+    if (m == WM_LBUTTONDOWN) {  // click on a checkbox: tick / untick it
+        POINT cp = {(short)LOWORD(l), (short)HIWORD(l)};
+        int cl = CheckboxLineAt(cp);
+        if (cl >= 0) {
+            ToggleCheckLine(cl);
+            return 0;
+        }
+    }
     if (m == WM_PAINT) {  // normal painting first, then the lines over the ticked items
         LRESULT r = CallWindowProcW(g_editProc, h, m, w, l);
         DrawStrikes(h);
@@ -2141,6 +2256,36 @@ static int PopHit(POINT pt) {
     return -1;
 }
 
+// ---- glass sliders (0 = note opacity, 1 = tab opacity) ----
+static int* SliderVal(int k) { return k == 0 ? &g_bodyAlpha : &g_tabAlpha; }
+
+static int SliderX0() { return POP_PAD + 8; }          // left end of the track
+static int SliderX1() { return POP_W - POP_PAD - 8; }  // right end of the track
+
+static RECT PopSliderRect(int k) {
+    int y = POP_SL_Y + k * POP_SL_H;
+    RECT r = {POP_PAD, y + 16, POP_W - POP_PAD, y + 38};
+    return r;
+}
+
+static int PopSliderHit(POINT pt) {
+    for (int k = 0; k < 1; k++) {
+        RECT r = PopSliderRect(k);
+        if (PtInRect(&r, pt)) return k;
+    }
+    return -1;
+}
+
+// x position of the mouse -> opacity value
+static void PopSliderSet(int k, int x) {
+    int x0 = SliderX0(), x1 = SliderX1();
+    x = ClampInt(x, x0, x1);
+    int span = ALPHA_MIN > 100 ? 1 : (100 - ALPHA_MIN);
+    int v = ALPHA_MIN + ((x - x0) * span + (x1 - x0) / 2) / (x1 - x0);
+    (void)k;
+    g_bodyAlpha = g_tabAlpha = ClampInt(v, ALPHA_MIN, 100);  // one slider controls both
+}
+
 static void PopupPaint(G::Graphics& g, int W, int H) {
     if (g_notes.empty()) return;
     Note& cur = g_notes[g_active];
@@ -2196,10 +2341,55 @@ static void PopupPaint(G::Graphics& g, int W, int H) {
             g.DrawString(isAuto ? L"A" : L"=", -1, &font, rf, &center, &autoBrush);
         }
     }
+
+    // glass sliders: how see-through the note and the tabs are
+    G::StringFormat rightFmt;
+    rightFmt.SetAlignment(G::StringAlignmentFar);
+    rightFmt.SetLineAlignment(G::StringAlignmentCenter);
+    const wchar_t* sNames[1] = {L"Glass opacity"};
+    float tx0 = (float)SliderX0(), tx1 = (float)SliderX1();
+    for (int k = 0; k < 1; k++) {
+        int y = POP_SL_Y + k * POP_SL_H;
+        int v = *SliderVal(k);
+        g.DrawString(sNames[k], -1, &font, G::RectF((float)POP_PAD, (float)y, 130.0f, 18.0f), &left, &labelBrush);
+        std::wstring pct = std::to_wstring(v) + L"%";
+        g.DrawString(pct.c_str(), -1, &font,
+                     G::RectF((float)POP_PAD, (float)y, (float)(POP_W - 2 * POP_PAD), 18.0f), &rightFmt, &autoBrush);
+
+        float cy = (float)(y + 27);
+        float kx = tx0 + (tx1 - tx0) * (float)(v - ALPHA_MIN) / (float)(100 - ALPHA_MIN);
+
+        G::GraphicsPath track;
+        RoundRectPath(track, tx0, cy - 3.0f, tx1 - tx0, 6.0f, 3.0f);
+        G::SolidBrush trackB(G::Color(255, 232, 226, 214));
+        g.FillPath(&trackB, &track);
+
+        float fw = kx - tx0;
+        if (fw < 6.0f) fw = 6.0f;
+        G::GraphicsPath filled;
+        RoundRectPath(filled, tx0, cy - 3.0f, fw, 6.0f, 3.0f);
+        G::SolidBrush fillB(G::Color(255, 90, 160, 225));
+        g.FillPath(&fillB, &filled);
+
+        bool hot = (g_popDrag == k);
+        float kr = hot ? 9.0f : 8.0f;
+        G::SolidBrush shadow(G::Color(40, 60, 40, 20));
+        g.FillEllipse(&shadow, kx - kr, cy - kr + 1.5f, kr * 2, kr * 2);
+        G::SolidBrush knob(G::Color(255, 255, 255, 255));
+        g.FillEllipse(&knob, kx - kr, cy - kr, kr * 2, kr * 2);
+        G::Pen knobPen(G::Color(255, 200, 190, 175), 1.0f);
+        g.DrawEllipse(&knobPen, kx - kr, cy - kr, kr * 2, kr * 2);
+    }
 }
 
 static void RenderPopup() {
     if (g_popup) RenderLayered(g_popup, POP_W, POP_H, PopupPaint);
+}
+
+// the glass sliders changed: show the new look straight away
+static void AlphaChanged() {
+    Render();
+    RenderPopup();
 }
 
 static LRESULT CALLBACK PopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2213,6 +2403,11 @@ static LRESULT CALLBACK PopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_MOUSEMOVE: {
         POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
+        if (g_popDrag >= 0) {  // dragging a glass slider
+            PopSliderSet(g_popDrag, pt.x);
+            AlphaChanged();
+            return 0;
+        }
         int h = PopHit(pt);
         if (h != g_popHover) {
             g_popHover = h;
@@ -2235,14 +2430,35 @@ static LRESULT CALLBACK PopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_SETCURSOR:
+        if (g_popDrag >= 0) {
+            SetCursor(LoadCursor(nullptr, IDC_HAND));
+            return TRUE;
+        }
         if (g_popHover >= 0) {
             SetCursor(LoadCursor(nullptr, IDC_HAND));
             return TRUE;
+        }
+        {
+            POINT cp;
+            GetCursorPos(&cp);
+            ScreenToClient(hwnd, &cp);
+            if (PopSliderHit(cp) >= 0) {
+                SetCursor(LoadCursor(nullptr, IDC_HAND));
+                return TRUE;
+            }
         }
         break;
 
     case WM_LBUTTONDOWN: {
         POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
+        int sk = PopSliderHit(pt);
+        if (sk >= 0) {  // start dragging a glass slider
+            g_popDrag = sk;
+            SetCapture(hwnd);
+            PopSliderSet(sk, pt.x);
+            AlphaChanged();
+            return 0;
+        }
         int idx = PopHit(pt);
         if (idx >= 0 && g_hwnd) {
             Note& n = g_notes[g_active];
@@ -2257,6 +2473,19 @@ static LRESULT CALLBACK PopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_LBUTTONUP:
+        if (g_popDrag >= 0) {
+            g_popDrag = -1;
+            ReleaseCapture();
+            RenderPopup();
+            SaveAll();
+        }
+        return 0;
+
+    case WM_CAPTURECHANGED:
+        g_popDrag = -1;
+        return 0;
+
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) DestroyWindow(hwnd);
         return 0;
@@ -2268,6 +2497,7 @@ static LRESULT CALLBACK PopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         g_popup = nullptr;
         g_popHover = -1;
+        g_popDrag = -1;
         g_popTracking = false;
         g_popClosedAt = GetTickCount();
         return 0;
@@ -2279,6 +2509,7 @@ static void OpenColorPopup() {
     if (g_popup) { DestroyWindow(g_popup); return; }
     if (GetTickCount() - g_popClosedAt < 250) return;  // the click that just closed it
 
+    g_popDrag = -1;
     RECT rc = SelfRect();
     RECT b = BtnRect(B_COLOR, rc);
     RECT wr;
@@ -3033,7 +3264,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return TRUE;
                 }
             }
-            if (HitButton(pt) || HitTab(pt) >= 0) {
+            if (HitButton(pt) || HitTab(pt) >= 0 || CheckboxAtMain(pt)) {
                 SetCursor(LoadCursor(nullptr, IDC_HAND));
                 return TRUE;
             }
@@ -3050,6 +3281,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (nh < MinH()) nh = MinH();
             SetWindowPos(hwnd, nullptr, 0, 0, nw, nh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
+        return 0;
+
+    case WM_MOUSEWHEEL:  // the text window is see-through, so the wheel can land here: scroll the text
+        if (EditAlive()) SendMessageW(g_edit, EM_LINESCROLL, 0, -(short)HIWORD(wp) / 40);
         return 0;
 
     case WM_ERASEBKGND:
@@ -3086,6 +3321,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (t >= 0 && t != g_active) {
                 SwitchTab(t);
                 SetFocus(g_edit);
+            } else if (t < 0 && EditAlive()) {
+                // the see-through parts of the text window let clicks fall through to here:
+                // put the cursor where the click was
+                RECT ta = TextAreaRect();
+                POINT pe = {pt.x - ta.left, pt.y - ta.top};
+                int cl = PtInRect(&ta, pt) ? CheckboxLineAt(pe) : -1;
+                if (cl >= 0) {  // click on a checkbox: tick / untick it
+                    ToggleCheckLine(cl);
+                    SetFocus(g_edit);
+                } else if (PtInRect(&ta, pt)) {
+                    LRESULT cp = SendMessageW(g_edit, EM_CHARFROMPOS, 0,
+                                              MAKELPARAM(pt.x - ta.left, pt.y - ta.top));
+                    int idx = (int)LOWORD(cp);
+                    SetFocus(g_edit);
+                    SendMessageW(g_edit, EM_SETSEL, idx, idx);
+                }
             }
         }
         return 0;
@@ -3179,12 +3430,15 @@ static DWORD WINAPI WidgetThread(LPVOID) {
     G::GdiplusStartupInput gsi;
     G::GdiplusStartup(&g_gdipToken, &gsi, nullptr);
 
-    g_font = CreateFontW(-17, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI Symbol");
+    // grayscale anti-aliasing (not ClearType): the text window is color-keyed for the glass
+    // effect, and colored ClearType edges would show up against a see-through background
+    g_font = CreateFontW(-17, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI Symbol");
 
     g_closing = false;
     g_colorAnimRunning = false;
     g_dragMode = 0;
     g_popup = nullptr;
+    g_popDrag = -1;
     g_remPopup = nullptr;
     g_board = nullptr;
     for (int i = 0; i < MAX_NOTES; i++) g_tabShown[i] = RGB(255, 233, 168);
@@ -3261,9 +3515,12 @@ static DWORD WINAPI WidgetThread(LPVOID) {
                              WS_POPUP, x, y, w, h, nullptr, nullptr, inst, nullptr);
 
     // the text box lives in its own small window on top of the note, so the note itself
-    // can have smooth per-pixel edges
-    g_host = CreateWindowExW(WS_EX_TOOLWINDOW, hc.lpszClassName, L"",
+    // can have smooth per-pixel edges. This window is layered and color-keyed with the body
+    // color (see UpdateBrush): the background of the text is see-through, only the letters are
+    // solid, which is what makes the glass effect possible.
+    g_host = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, hc.lpszClassName, L"",
                              WS_POPUP | WS_CLIPCHILDREN, 0, 0, 10, 10, g_hwnd, nullptr, inst, nullptr);
+    SetLayeredWindowAttributes(g_host, g_bodyShown, 0, LWA_COLORKEY);
     g_edit = CreateWindowExW(0, L"EDIT", L"",
                              WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
                              0, 0, 10, 10, g_host, nullptr, inst, nullptr);
